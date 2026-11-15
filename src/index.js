@@ -54,13 +54,34 @@ commands.set('ping', async (message) => {
 });
 
 // ─── Event: Ready ───
-client.once('ready', () => {
+client.once('ready', async () => {
   console.log(`✅ Mochi Bot is online! Logged in as ${client.user.tag}`);
   console.log(`📊 Serving ${client.guilds.cache.size} server(s)`);
   console.log(`🔧 Prefix: "${config.prefix}"`);
 
   // Set activity
   client.user.setActivity(`${config.prefix} help`, { type: 'WATCHING' });
+
+  // Test Supabase connection
+  try {
+    const { error } = await supabase.from('wallets').select('id').limit(1);
+    if (error && error.code !== 'PGRST116') {
+      console.warn(`⚠️ Supabase connection warning: ${error.message}`);
+    } else {
+      console.log('✅ Supabase database connected successfully.');
+    }
+  } catch (err) {
+    if (err.message?.includes('fetch failed') || err.cause?.code === 'ENOTFOUND') {
+      console.error('\n' + '='.repeat(60));
+      console.error('🚨 SUPABASE CONNECTION ERROR: Host not found (ENOTFOUND)');
+      console.error(`🚨 Target URL: ${config.supabase.url}`);
+      console.error('🚨 Cause: Your Supabase project is paused due to inactivity, or the SUPABASE_URL is invalid.');
+      console.error('🚨 Fix: Open https://supabase.com/dashboard and click "Restore project".');
+      console.error('='.repeat(60) + '\n');
+    } else {
+      console.error('❌ Supabase connection error:', err);
+    }
+  }
 });
 
 // ─── Event: Message Create ───
@@ -91,12 +112,26 @@ client.on('messageCreate', async (message) => {
   try {
     await command(message, args, guildId);
   } catch (error) {
-    console.error(`❌ Error in command "${commandName}":`, error);
+    const isDbUnreachable =
+      error.message?.includes('fetch failed') ||
+      error.cause?.code === 'ENOTFOUND' ||
+      error.code === 'ENOTFOUND';
 
-    const errorEmbed = embeds.error(
-      'Oops! 💥',
-      'Something went wrong while executing that command. Please try again later.'
-    );
+    if (isDbUnreachable) {
+      console.error(`❌ Database unreachable in command "${commandName}": Supabase project is paused or URL is unreachable.`);
+    } else {
+      console.error(`❌ Error in command "${commandName}":`, error);
+    }
+
+    const errorEmbed = isDbUnreachable
+      ? embeds.error(
+          'Database Unavailable 💤',
+          'Unable to reach the database. Your Supabase project might be paused due to inactivity.\nPlease check the Supabase dashboard to restore it.'
+        )
+      : embeds.error(
+          'Oops! 💥',
+          'Something went wrong while executing that command. Please try again later.'
+        );
 
     // Only reply if we haven't already
     try {
