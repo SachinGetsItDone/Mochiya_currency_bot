@@ -36,7 +36,7 @@ A feature-rich Discord economy bot with tournament management, match betting, an
 
 1. Create a project at [Supabase](https://supabase.com)
 2. Go to **SQL Editor > New Query**
-3. Copy the contents of `supabase/schema.sql` and run it
+3. Copy the contents of `supabase/schema.sql` and run it *(or run `supabase/migration_multi_betting.sql` when upgrading an existing database)*
 4. Go to **Project Settings > API**:
    - Copy **Project URL**
    - Copy **service_role key** (NOT the anon key — the bot needs admin access)
@@ -114,7 +114,7 @@ railway up
 |---------|-------------|
 | `mochi matches` | List open matches |
 | `mochi matchinfo <id>` | Match details |
-| `mochi support <player> <amount>` | Place a bet |
+| `mochi support [match_id] <player> <amount>` | Place a bet |
 
 ### Season Shop
 
@@ -135,7 +135,7 @@ railway up
 | `mochi give @user <amount>` | Grant coins |
 | `mochi setbudget @user <amount>` | Set tournament budget |
 | `mochi addplayer <name> <price>` | Add player to pool |
-| `mochi creatematch <A> <B>` | Create betting match |
+| `mochi creatematch <A> vs <B> [vs C ...] [Odds...]` | Create multi-contender match (2–20 contenders; trailing odds or `Name:Odds`) |
 | `mochi endmatch <id> <winner>` | End match & payout |
 | `mochi cancelmatch <id>` | Cancel & refund |
 | `mochi additem <name> <price> <stock> <date> <type> <rarity> <desc> [role_id]` | Add shop item |
@@ -158,7 +158,8 @@ railway up
 │       ├── permissions.js    # Admin & role permission checks
 │       └── embeds.js         # Embed formatting utilities
 ├── supabase/
-│   └── schema.sql            # Full database setup
+│   ├── schema.sql                  # Full database setup
+│   └── migration_multi_betting.sql # Migration for multi-contender matches
 ├── package.json
 ├── .env.example
 ├── .gitignore

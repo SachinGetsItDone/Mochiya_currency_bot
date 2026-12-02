@@ -85,18 +85,22 @@ CREATE INDEX IF NOT EXISTS idx_players_guild_owner_id ON players(guild_id, owner
 CREATE TABLE IF NOT EXISTS matches (
   id SERIAL PRIMARY KEY,
   guild_id TEXT NOT NULL,
-  player_a TEXT NOT NULL,
-  player_b TEXT NOT NULL,
+  player_a TEXT,
+  player_b TEXT,
+  participants JSONB NOT NULL CONSTRAINT matches_participants_check CHECK (
+    jsonb_typeof(participants) = 'array' AND jsonb_array_length(participants) >= 2
+  ),
   status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'closed', 'cancelled')),
   winner TEXT,
-  odds_a NUMERIC(5,2), -- Odds multiplier for Player A (e.g. 1.15)
-  odds_b NUMERIC(5,2), -- Odds multiplier for Player B (e.g. 2.00)
+  odds_a NUMERIC(5,2), -- Legacy odds multiplier for Player A (e.g. 1.15)
+  odds_b NUMERIC(5,2), -- Legacy odds multiplier for Player B (e.g. 2.00)
   created_by TEXT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE INDEX IF NOT EXISTS idx_matches_guild_status ON matches(guild_id, status);
 CREATE INDEX IF NOT EXISTS idx_matches_guild ON matches(guild_id);
+CREATE INDEX IF NOT EXISTS idx_matches_participants ON matches USING GIN (participants);
 
 -- ============================================
 -- 6. Match Bets Table

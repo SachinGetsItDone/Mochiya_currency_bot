@@ -5,6 +5,7 @@ const { getBalance, credit, debit } = require('./utils/wallet');
 const economyCommands = require('./commands/economy');
 const tournamentCommands = require('./commands/tournament');
 const bettingCommands = require('./commands/betting');
+const { getMatchParticipants } = bettingCommands;
 const shopCommands = require('./commands/shop');
 const rouletteCommands = require('./commands/roulette');
 const embeds = require('./utils/embeds');
@@ -146,18 +147,28 @@ client.on('messageCreate', async (message) => {
 client.on('interactionCreate', async (interaction) => {
   if (interaction.isButton()) {
     const customId = interaction.customId;
-    if (customId.startsWith('bet_a_') || customId.startsWith('bet_b_')) {
+    let matchId = null;
+    let participantIdx = null;
+
+    const idxButtonMatch = customId.match(/^bet_idx_(\d+)_(\d+)$/);
+    if (idxButtonMatch) {
+      matchId = parseInt(idxButtonMatch[1], 10);
+      participantIdx = parseInt(idxButtonMatch[2], 10);
+    } else if (customId.startsWith('bet_a_') || customId.startsWith('bet_b_')) {
+      participantIdx = customId.startsWith('bet_a_') ? 0 : 1;
+      matchId = parseInt(customId.split('_')[2], 10);
+    }
+
+    if (matchId !== null && !isNaN(matchId) && participantIdx !== null && !isNaN(participantIdx)) {
       const { ModalBuilder, TextInputBuilder, TextInputStyle, ActionRowBuilder } = require('discord.js');
-      const isPlayerA = customId.startsWith('bet_a_');
-      const matchId = customId.split('_')[2];
 
       const modal = new ModalBuilder()
-        .setCustomId(`bet_modal_${isPlayerA ? 'a' : 'b'}_${matchId}`)
+        .setCustomId(`bet_modal_idx_${matchId}_${participantIdx}`)
         .setTitle('Place Match Bet 🎲');
 
       const amountInput = new TextInputBuilder()
         .setCustomId('bet_amount')
-        .setLabel('How much coins do you want to bet?')
+        .setLabel('How many coins do you want to bet?')
         .setStyle(TextInputStyle.Short)
         .setPlaceholder('Enter coin amount (e.g. 500)')
         .setRequired(true);
@@ -174,14 +185,32 @@ client.on('interactionCreate', async (interaction) => {
     const customId = interaction.customId;
     if (customId.startsWith('bet_modal_')) {
       await interaction.deferReply({ ephemeral: true });
-      const parts = customId.split('_');
-      const playerLetter = parts[2];
-      const matchId = parseInt(parts[3]);
-      const amountStr = interaction.fields.getTextInputValue('bet_amount');
-      const amount = parseInt(amountStr);
+
+      let matchId = NaN;
+      let participantIdx = -1;
+
+      const idxModalMatch = customId.match(/^bet_modal_idx_(\d+)_(\d+)$/);
+      if (idxModalMatch) {
+        matchId = parseInt(idxModalMatch[1], 10);
+        participantIdx = parseInt(idxModalMatch[2], 10);
+      } else {
+        const legacyModalMatch = customId.match(/^bet_modal_([ab])_(\d+)$/);
+        if (legacyModalMatch) {
+          participantIdx = legacyModalMatch[1] === 'a' ? 0 : 1;
+          matchId = parseInt(legacyModalMatch[2], 10);
+        }
+      }
+
+      const amountStr = interaction.fields.getTextInputValue('bet_amount').trim();
+      const amount = /^\d+$/.test(amountStr) ? parseInt(amountStr, 10) : NaN;
 
       if (isNaN(amount) || amount <= 0) {
-        await interaction.followUp({ content: '❌ Please enter a valid positive number for your bet.', ephemeral: true });
+        await interaction.followUp({ content: '❌ Please enter a valid positive whole number for your bet.', ephemeral: true });
+        return;
+      }
+
+      if (isNaN(matchId) || participantIdx < 0) {
+        await interaction.followUp({ content: '❌ Invalid bet modal submission.', ephemeral: true });
         return;
       }
 
@@ -201,7 +230,14 @@ client.on('interactionCreate', async (interaction) => {
         return;
       }
 
-      const playerName = playerLetter === 'a' ? match.player_a : match.player_b;
+      const participants = getMatchParticipants(match);
+      const selectedParticipant = participants[participantIdx];
+      if (!selectedParticipant) {
+        await interaction.followUp({ content: '❌ Invalid contender selected for this match.', ephemeral: true });
+        return;
+      }
+
+      const playerName = selectedParticipant.name;
 
       // Check if user already placed a bet on this match
       const { data: existingBet } = await supabase
@@ -209,7 +245,7 @@ client.on('interactionCreate', async (interaction) => {
         .select('id')
         .eq('match_id', match.id)
         .eq('user_id', interaction.user.id)
-        .single();
+        .maybeSingle();
 
       if (existingBet) {
         await interaction.followUp({ content: '❌ You have already placed a bet on this match. Only one bet is allowed.', ephemeral: true });
@@ -238,11 +274,15 @@ client.on('interactionCreate', async (interaction) => {
 
         if (betError) {
           await credit(interaction.user.id, guildId, amount, 'bet_refund', `Refund for failed bet on Match #${match.id}`);
+          if (betError.code === '23505') {
+            await interaction.followUp({ content: '❌ You have already placed a bet on this match. Only one bet is allowed.', ephemeral: true });
+            return;
+          }
           throw betError;
         }
 
         await interaction.followUp({ content: `✅ Bet placed successfully! You bet **${amount.toLocaleString()}** coins on **${playerName}**! 🍀`, ephemeral: true });
-        
+
         // Optionally send a public notification in the channel
         await interaction.channel.send(`🎲 **${interaction.user.username}** placed a bet of **${amount.toLocaleString()}** coins on **${playerName}**!`);
       } catch (err) {
@@ -323,7 +363,7 @@ async function sendHelp(message) {
 
 • \`matchinfo \` — Match details & bet stats (\`matchinfo <id>\`)
 
-• \`support   \` — Place a bet (\`support <player> <amount>\`)
+• \`support   \` — Place a bet (\`support [match id] <player> <amount>\`)
       `.trim()),
 
     help_shop: new (require('discord.js').EmbedBuilder)()
@@ -376,7 +416,7 @@ async function sendHelp(message) {
 
 • \`addplayer   \` — Add player to pool (\`addplayer <name> <price>\`)
 
-• \`creatematch \` — Open match (\`creatematch <PlayerA> vs <PlayerB> [OddsA] [OddsB]\`)
+• \`creatematch \` — Open match (\`creatematch <A> vs <B> [vs C ...] [Odds...]\` or \`A:1.8 vs B:2.5 ...\`)
 
 • \`endmatch    \` — Close & payout (\`endmatch <id> <Winner>\`)
 

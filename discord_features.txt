@@ -17,7 +17,7 @@
 🎲 **Match Betting**
 • `matches [page]` — View open matches
 • `matchinfo <id>` — Check match details & bet stats
-• `support <player> <amount>` — Bet coins on a player (winnings split proportionally!)
+• `support [match id] <player> <amount>` — Bet coins on a contender (fixed odds if set, otherwise proportional pool!)
 
 🛒 **Season Shop**
 • `shop [page]` — Browse items in the season shop
@@ -32,7 +32,7 @@
 • `give @user <amount>` — Grant coins to a user
 • `setbudget @user <amount>` — Set tournament budget
 • `addplayer <name> <price>` — Add player to the pool
-• `creatematch <playerA> vs <playerB> [OddsA] [OddsB]` — Open new match for betting (optional fixed odds)
+• `creatematch <A> vs <B> [vs C ...] [Odds...]` — Open a 2–20 contender match for betting (supports trailing odds or inline `Name:Odds`)
 • `endmatch <id> <winner>` — Set winner & distribute wins (supports set odds or proportional payouts)
 • `cancelmatch <id>` — Cancel match & refund all bets
 • `additem` — Add shop item (supports quoted names/descriptions)
