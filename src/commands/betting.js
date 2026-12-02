@@ -4,7 +4,6 @@ const {
   ButtonStyle,
   EmbedBuilder,
   ModalBuilder,
-  StringSelectMenuBuilder,
   TextInputBuilder,
   TextInputStyle,
 } = require('discord.js');
@@ -15,26 +14,17 @@ const embeds = require('../utils/embeds');
 
 const MIN_CONTENDERS = 2;
 const MAX_CONTENDERS = 20;
-const MAX_BUTTON_CONTENDERS = 5;
+const BUTTONS_PER_ROW = 5;
 const MAX_EMBED_TITLE = 256;
 const MAX_EMBED_DESCRIPTION = 4096;
 const MAX_BUTTON_LABEL = 80;
-const MAX_SELECT_OPTION_LABEL = 100;
 const MAX_LEGACY_ODDS = 999.99;
 
-const CONTENDER_EMOJIS = [
-  '🟦', '🟥', '🟩', '🟨', '🟪', '🟧',
-  '7️⃣', '8️⃣', '9️⃣', '🔟',
-  '🔵', '🔴', '🟢', '🟡', '🟣', '🟠',
-  '🔷', '🔶', '💠', '⭐',
-];
-
-const BUTTON_STYLES = [
-  ButtonStyle.Primary,
-  ButtonStyle.Danger,
-  ButtonStyle.Success,
-  ButtonStyle.Secondary,
-  ButtonStyle.Primary,
+const FIRST_THREE_EMOJIS = ['🟦', '🟥', '🟩'];
+const FIRST_THREE_BUTTON_STYLES = [
+  ButtonStyle.Primary, // 1st: Blue
+  ButtonStyle.Danger,  // 2nd: Red
+  ButtonStyle.Success, // 3rd: Green
 ];
 
 const NUMERIC_TOKEN_RE = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/;
@@ -46,12 +36,23 @@ const INLINE_ODDS_RE = /^(.+?):\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))$/;
 const dashboardMessages = new Map();
 
 /**
- * Return a distinct color/number badge emoji for contender index (0..19).
+ * Return badge emoji for contender index:
+ * 1st = Blue (🟦), 2nd = Red (🟥), 3rd = Green (🟩), 4th+ = Blue (🟦).
  * @param {number} index
  * @returns {string}
  */
 function getContenderEmoji(index) {
-  return CONTENDER_EMOJIS[index] || `#${index + 1}`;
+  return FIRST_THREE_EMOJIS[index] || '🟦';
+}
+
+/**
+ * Return Discord ButtonStyle for contender index:
+ * 1st = Blue (Primary), 2nd = Red (Danger), 3rd = Green (Success), 4th+ = Blue (Primary).
+ * @param {number} index
+ * @returns {number}
+ */
+function getContenderButtonStyle(index) {
+  return FIRST_THREE_BUTTON_STYLES[index] || ButtonStyle.Primary;
 }
 
 /**
@@ -385,9 +386,9 @@ function formatBetButtonLabel(index, participant) {
 }
 
 /**
- * Build interactive dashboard components:
- * - 2–5 contenders: one ActionRow of indexed buttons (`bet:<matchId>:<idx>`)
- * - 6–20 contenders: one ActionRow with a StringSelectMenuBuilder (`bet_select:<matchId>`)
+ * Build interactive dashboard button rows for all 2–20 contenders (up to 5 buttons
+ * per row, max 4 rows = 20 buttons). Each button shows the contender's name and odds,
+ * with contenders 4+ styled in blue (ButtonStyle.Primary).
  * @param {number|string} matchId
  * @param {Array<{ name: string, odds: number|null }>} participants
  * @param {{ disabled?: boolean }} [options]
@@ -396,55 +397,28 @@ function formatBetButtonLabel(index, participant) {
 function buildDashboardComponents(matchId, participants, { disabled = false } = {}) {
   if (!participants || participants.length === 0) return [];
 
-  if (participants.length <= MAX_BUTTON_CONTENDERS) {
+  const rows = [];
+  for (let i = 0; i < participants.length; i += BUTTONS_PER_ROW) {
+    const chunk = participants.slice(i, i + BUTTONS_PER_ROW);
     const row = new ActionRowBuilder();
-    participants.forEach((participant, idx) => {
+
+    chunk.forEach((participant, offset) => {
+      const idx = i + offset;
       const btn = new ButtonBuilder()
         .setCustomId(`bet:${matchId}:${idx}`)
         .setLabel(formatBetButtonLabel(idx, participant))
-        .setStyle(BUTTON_STYLES[idx % BUTTON_STYLES.length]);
+        .setStyle(getContenderButtonStyle(idx));
 
       if (disabled) {
         btn.setDisabled(true);
       }
       row.addComponents(btn);
     });
-    return [row];
+
+    rows.push(row);
   }
 
-  const options = participants.slice(0, 25).map((participant, idx) => {
-    const rawLabel = `${idx + 1}. ${participant.name}`;
-    const label =
-      rawLabel.length > MAX_SELECT_OPTION_LABEL
-        ? `${rawLabel.slice(0, MAX_SELECT_OPTION_LABEL - 1)}…`
-        : rawLabel;
-    const description =
-      participant.odds !== null
-        ? `Fixed Odds: ${participant.odds.toFixed(2)}x`
-        : 'Dynamic pool odds';
-    return {
-      label,
-      value: String(idx),
-      description: description.slice(0, 100),
-    };
-  });
-
-  const selectMenu = new StringSelectMenuBuilder()
-    .setCustomId(`bet_select:${matchId}`)
-    .setPlaceholder(
-      disabled
-        ? 'Betting is closed for this match'
-        : `Select a contender to bet on (${participants.length} contenders)...`
-    )
-    .setMinValues(1)
-    .setMaxValues(1)
-    .addOptions(options);
-
-  if (disabled) {
-    selectMenu.setDisabled(true);
-  }
-
-  return [new ActionRowBuilder().addComponents(selectMenu)];
+  return rows;
 }
 
 /**
@@ -498,14 +472,10 @@ function buildMatchDashboardEmbed(match, participants, bets = []) {
     color = 0xF1C40F;
     statusBanner = `⛔ Match **#${match.id}** has been cancelled. All bets have been refunded.`;
   } else {
-    const controlHint =
-      participants.length <= MAX_BUTTON_CONTENDERS
-        ? 'Click a button below'
-        : 'Select a contender from the dropdown below';
     statusBanner =
       participants.length === 2
-        ? `🏆 A new match is now open for betting!\n${controlHint} or use \`mochi support [match id] <player> <amount>\` to place your bet.`
-        : `🏆 A **${participants.length}-contender** match is now open for betting!\n${controlHint} or use \`mochi support [match id] <player> <amount>\` to place your bet.`;
+        ? `🏆 A new match is now open for betting!\nClick a button below or use \`mochi support [match id] <player> <amount>\` to place your bet.`
+        : `🏆 A **${participants.length}-contender** match is now open for betting!\nClick a button below or use \`mochi support [match id] <player> <amount>\` to place your bet.`;
   }
 
   const contenderLines = participants.map((p, idx) => {
