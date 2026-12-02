@@ -1,4 +1,13 @@
-const { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder } = require('discord.js');
+const {
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  EmbedBuilder,
+  ModalBuilder,
+  StringSelectMenuBuilder,
+  TextInputBuilder,
+  TextInputStyle,
+} = require('discord.js');
 const { supabase } = require('../utils/supabase');
 const { getBalance, debit, credit } = require('../utils/wallet');
 const { isAdmin } = require('../utils/permissions');
@@ -6,15 +15,44 @@ const embeds = require('../utils/embeds');
 
 const MIN_CONTENDERS = 2;
 const MAX_CONTENDERS = 20;
+const MAX_BUTTON_CONTENDERS = 5;
 const MAX_EMBED_TITLE = 256;
 const MAX_EMBED_DESCRIPTION = 4096;
 const MAX_BUTTON_LABEL = 80;
+const MAX_SELECT_OPTION_LABEL = 100;
 const MAX_LEGACY_ODDS = 999.99;
+
+const CONTENDER_EMOJIS = [
+  '🟦', '🟥', '🟩', '🟨', '🟪', '🟧',
+  '7️⃣', '8️⃣', '9️⃣', '🔟',
+  '🔵', '🔴', '🟢', '🟡', '🟣', '🟠',
+  '🔷', '🔶', '💠', '⭐',
+];
+
+const BUTTON_STYLES = [
+  ButtonStyle.Primary,
+  ButtonStyle.Danger,
+  ButtonStyle.Success,
+  ButtonStyle.Secondary,
+  ButtonStyle.Primary,
+];
 
 const NUMERIC_TOKEN_RE = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/;
 const POSITIVE_INT_RE = /^\d+$/;
 const MATCH_ID_ARG_RE = /^#?(\d+)$/;
 const INLINE_ODDS_RE = /^(.+?):\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))$/;
+
+// In-memory registry of Live Match Dashboard messages: matchId -> { channelId, messageId, message }
+const dashboardMessages = new Map();
+
+/**
+ * Return a distinct color/number badge emoji for contender index (0..19).
+ * @param {number} index
+ * @returns {string}
+ */
+function getContenderEmoji(index) {
+  return CONTENDER_EMOJIS[index] || `#${index + 1}`;
+}
 
 /**
  * Normalize a raw odds value to a positive finite number, or null if unset/invalid.
@@ -150,8 +188,8 @@ function countTrailingNumericTokens(tokens, minReservedHead = 1) {
  * Parse and validate `creatematch` arguments into participants [{ name, odds }].
  * Supports:
  * - `A vs B` / `A vs B vs C ...` (up to 20 contenders)
- * - Trailing odds: `A vs B vs C 1.8 2.5 4.0`
- * - Inline odds: `A:1.8 vs B:2.5 vs C:4.0` (or mixed with unset odds `A:1.8 vs B`)
+ * - Trailing odds: `A vs B vs C 1.1 1.2 1.3`
+ * - Inline odds: `A:1.1 vs B:1.2 vs C:1.3` (or mixed with unset odds `A:1.1 vs B`)
  * - Legacy 2-contender without `vs`: `A B [OddsA] [OddsB]`
  * @param {string[]} args
  * @param {object} [message]
@@ -162,7 +200,7 @@ function parseCreateMatchArgs(args, message = null) {
     'Usage: `mochi creatematch <A> vs <B> [vs C ...] [Odds...]`\n' +
     'Examples:\n' +
     '• `mochi creatematch Alpha vs Beta`\n' +
-    '• `mochi creatematch Team A vs Team B vs Team C 1.8 2.5 4.0`\n' +
+    '• `mochi creatematch A vs B vs C 1.1 1.2 1.3`\n' +
     '• `mochi creatematch Alpha:1.8 vs Beta:2.5 vs Gamma`';
 
   if (!Array.isArray(args) || args.length < 2) {
@@ -173,7 +211,6 @@ function parseCreateMatchArgs(args, message = null) {
   let rawEntries = []; // [{ rawName, rawOdds }]
 
   if (hasVs) {
-    // Split args on case-insensitive "vs"
     const segments = [];
     let current = [];
     for (const token of args) {
@@ -207,7 +244,6 @@ function parseCreateMatchArgs(args, message = null) {
       };
     }
 
-    // Check inline odds per segment first (handles `Team A:1.8` and `Team A: 1.8`)
     const inlineParsed = segments.map((segTokens) => {
       const joined = segTokens.join(' ').trim();
       const m = joined.match(INLINE_ODDS_RE);
@@ -288,7 +324,6 @@ function parseCreateMatchArgs(args, message = null) {
     rawEntries = [extractInline(rawNameA, rawOddsA), extractInline(rawNameB, rawOddsB)];
   }
 
-  // Validate names, uniqueness, and odds
   const seenNames = new Set();
   const participants = [];
 
@@ -350,40 +385,70 @@ function formatBetButtonLabel(index, participant) {
 }
 
 /**
- * Build up to 4 ActionRows (5 buttons each) for 2–20 contenders.
+ * Build interactive dashboard components:
+ * - 2–5 contenders: one ActionRow of indexed buttons (`bet:<matchId>:<idx>`)
+ * - 6–20 contenders: one ActionRow with a StringSelectMenuBuilder (`bet_select:<matchId>`)
+ * @param {number|string} matchId
+ * @param {Array<{ name: string, odds: number|null }>} participants
+ * @param {{ disabled?: boolean }} [options]
+ * @returns {ActionRowBuilder[]}
  */
-function buildBetButtonRows(matchId, participants) {
-  const rows = [];
-  const isTwo = participants.length === 2;
+function buildDashboardComponents(matchId, participants, { disabled = false } = {}) {
+  if (!participants || participants.length === 0) return [];
 
-  for (let i = 0; i < participants.length; i += 5) {
-    const chunk = participants.slice(i, i + 5);
+  if (participants.length <= MAX_BUTTON_CONTENDERS) {
     const row = new ActionRowBuilder();
+    participants.forEach((participant, idx) => {
+      const btn = new ButtonBuilder()
+        .setCustomId(`bet:${matchId}:${idx}`)
+        .setLabel(formatBetButtonLabel(idx, participant))
+        .setStyle(BUTTON_STYLES[idx % BUTTON_STYLES.length]);
 
-    chunk.forEach((participant, offset) => {
-      const idx = i + offset;
-      const style = isTwo
-        ? idx === 0
-          ? ButtonStyle.Primary
-          : ButtonStyle.Danger
-        : ButtonStyle.Primary;
-
-      row.addComponents(
-        new ButtonBuilder()
-          .setCustomId(`bet_idx_${matchId}_${idx}`)
-          .setLabel(formatBetButtonLabel(idx, participant))
-          .setStyle(style)
-      );
+      if (disabled) {
+        btn.setDisabled(true);
+      }
+      row.addComponents(btn);
     });
-
-    rows.push(row);
+    return [row];
   }
 
-  return rows;
+  const options = participants.slice(0, 25).map((participant, idx) => {
+    const rawLabel = `${idx + 1}. ${participant.name}`;
+    const label =
+      rawLabel.length > MAX_SELECT_OPTION_LABEL
+        ? `${rawLabel.slice(0, MAX_SELECT_OPTION_LABEL - 1)}…`
+        : rawLabel;
+    const description =
+      participant.odds !== null
+        ? `Fixed Odds: ${participant.odds.toFixed(2)}x`
+        : 'Dynamic pool odds';
+    return {
+      label,
+      value: String(idx),
+      description: description.slice(0, 100),
+    };
+  });
+
+  const selectMenu = new StringSelectMenuBuilder()
+    .setCustomId(`bet_select:${matchId}`)
+    .setPlaceholder(
+      disabled
+        ? 'Betting is closed for this match'
+        : `Select a contender to bet on (${participants.length} contenders)...`
+    )
+    .setMinValues(1)
+    .setMaxValues(1)
+    .addOptions(options);
+
+  if (disabled) {
+    selectMenu.setDisabled(true);
+  }
+
+  return [new ActionRowBuilder().addComponents(selectMenu)];
 }
 
 /**
- * Build a concise odds summary string for creatematch embed field (<= 1024 chars).
+ * Build a concise odds summary string for creatematch / dashboard embed field (<= 1024 chars).
  */
 function formatOddsSummary(participants) {
   const withOdds = participants.filter((p) => p.odds !== null);
@@ -391,15 +456,12 @@ function formatOddsSummary(participants) {
     return 'Dynamic (Based on pool)';
   }
 
-  if (participants.length === 2 && withOdds.length === 2) {
-    return `🟦 **${participants[0].odds.toFixed(2)}x**  |  🟥 **${participants[1].odds.toFixed(2)}x**`;
-  }
-
-  const parts = participants.map((p, idx) =>
-    p.odds !== null
-      ? `**${idx + 1}. ${p.name}**: **${p.odds.toFixed(2)}x**`
-      : `**${idx + 1}. ${p.name}**: Dynamic`
-  );
+  const parts = participants.map((p, idx) => {
+    const emoji = getContenderEmoji(idx);
+    return p.odds !== null
+      ? `${emoji} **${p.odds.toFixed(2)}x**`
+      : `${emoji} Dynamic`;
+  });
 
   let joined = parts.join('  |  ');
   if (joined.length > 1000) {
@@ -417,19 +479,163 @@ function formatOddsSummary(participants) {
 }
 
 /**
+ * Build the Live Match Dashboard Embed dynamically reflecting status, all
+ * contenders with distinct color/number emojis, payout odds, and live pool stats.
+ */
+function buildMatchDashboardEmbed(match, participants, bets = []) {
+  const allBets = bets || [];
+  const totalPool = allBets.reduce((sum, b) => sum + b.amount, 0);
+  const totalBets = allBets.length;
+  const isClosed = match.status === 'closed';
+  const isCancelled = match.status === 'cancelled';
+
+  let color = 0x00FF00;
+  let statusBanner;
+  if (isClosed) {
+    color = 0x2ECC71;
+    statusBanner = `🏁 Match **#${match.id}** has ended!\n🏆 **Winner: ${match.winner}**`;
+  } else if (isCancelled) {
+    color = 0xF1C40F;
+    statusBanner = `⛔ Match **#${match.id}** has been cancelled. All bets have been refunded.`;
+  } else {
+    const controlHint =
+      participants.length <= MAX_BUTTON_CONTENDERS
+        ? 'Click a button below'
+        : 'Select a contender from the dropdown below';
+    statusBanner =
+      participants.length === 2
+        ? `🏆 A new match is now open for betting!\n${controlHint} or use \`mochi support [match id] <player> <amount>\` to place your bet.`
+        : `🏆 A **${participants.length}-contender** match is now open for betting!\n${controlHint} or use \`mochi support [match id] <player> <amount>\` to place your bet.`;
+  }
+
+  const contenderLines = participants.map((p, idx) => {
+    const emoji = getContenderEmoji(idx);
+    const contenderBets = allBets.filter(
+      (b) => b.supported.toLowerCase() === p.name.toLowerCase()
+    );
+    const wagered = contenderBets.reduce((sum, b) => sum + b.amount, 0);
+    const pct = totalPool > 0 ? ((wagered / totalPool) * 100).toFixed(1) : '0.0';
+    const oddsTag = p.odds !== null ? ` — **${p.odds.toFixed(2)}x**` : '';
+    const winnerBadge =
+      match.winner && match.winner.toLowerCase() === p.name.toLowerCase() ? ' 🏆' : '';
+
+    return `${emoji} **${idx + 1}. ${p.name}**${winnerBadge}${oddsTag}\n└ Pool: **${wagered.toLocaleString()}** coins (**${pct}%**) • **${contenderBets.length}** bet${contenderBets.length === 1 ? '' : 's'}`;
+  });
+
+  const header = `${statusBanner}\n\n`;
+  let body = '';
+  for (let i = 0; i < contenderLines.length; i++) {
+    const line = contenderLines[i];
+    const next = body ? `${body}\n${line}` : line;
+    if (header.length + next.length > MAX_EMBED_DESCRIPTION - 60) {
+      body += `\n*…and ${contenderLines.length - i} more contender(s).*`;
+      break;
+    }
+    body = next;
+  }
+
+  return new EmbedBuilder()
+    .setColor(color)
+    .setTitle(`🎲 Live Match Dashboard (ID: #${match.id})`)
+    .setDescription(`${header}${body}`)
+    .addFields(
+      { name: '📊 Payout Odds', value: formatOddsSummary(participants) },
+      {
+        name: '💰 Total Pool',
+        value: `**${totalPool.toLocaleString()}** coins (**${totalBets}** bet${totalBets === 1 ? '' : 's'})`,
+        inline: true,
+      }
+    )
+    .setFooter({ text: 'Mochi Match System' })
+    .setTimestamp();
+}
+
+/**
+ * Register a Live Match Dashboard message so subsequent bets, endmatch, and
+ * cancelmatch can update/disable it in place.
+ */
+function registerDashboardMessage(matchId, msg) {
+  if (!matchId || !msg || !msg.id) return;
+  dashboardMessages.set(Number(matchId), {
+    channelId: msg.channelId || msg.channel?.id || null,
+    messageId: msg.id,
+    message: msg,
+  });
+}
+
+async function resolveDashboardMessage(matchId, fallbackMsgOrClient = null) {
+  if (fallbackMsgOrClient && typeof fallbackMsgOrClient.edit === 'function') {
+    registerDashboardMessage(matchId, fallbackMsgOrClient);
+    return fallbackMsgOrClient;
+  }
+
+  const entry = dashboardMessages.get(Number(matchId));
+  if (!entry) return null;
+
+  if (entry.message && typeof entry.message.edit === 'function') {
+    return entry.message;
+  }
+
+  const client = fallbackMsgOrClient?.channels ? fallbackMsgOrClient : null;
+  if (client && entry.channelId && entry.messageId) {
+    try {
+      const channel = await client.channels.fetch(entry.channelId);
+      if (channel?.messages?.fetch) {
+        const fetched = await channel.messages.fetch(entry.messageId);
+        if (fetched) {
+          entry.message = fetched;
+          return fetched;
+        }
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Refresh the Live Match Dashboard embed/components in place, disabling
+ * interactive controls when the match is closed or cancelled.
+ */
+async function refreshMatchDashboard(match, fallbackMsgOrClient = null) {
+  if (!match) return false;
+  const targetMsg = await resolveDashboardMessage(match.id, fallbackMsgOrClient);
+  if (!targetMsg) return false;
+
+  try {
+    const { data: bets, error: betsError } = await supabase
+      .from('match_bets')
+      .select('*')
+      .eq('match_id', match.id)
+      .eq('guild_id', match.guild_id);
+
+    if (betsError) return false;
+
+    const participants = getMatchParticipants(match);
+    const isFinished = match.status !== 'open';
+    const embed = buildMatchDashboardEmbed(match, participants, bets || []);
+    const components = buildDashboardComponents(match.id, participants, {
+      disabled: isFinished,
+    });
+
+    await targetMsg.edit({ embeds: [embed], components });
+    if (isFinished) {
+      dashboardMessages.delete(Number(match.id));
+    }
+    return true;
+  } catch (err) {
+    console.warn(`⚠️ Could not refresh Live Match Dashboard for Match #${match.id}:`, err.message);
+    return false;
+  }
+}
+
+/**
  * Format a compact contender line for `matches` list entries.
  */
 function formatMatchListContenders(participants, maxLength = 260) {
-  if (participants.length === 2) {
-    const [a, b] = participants;
-    const oddsA = a.odds !== null ? ` (${a.odds}x)` : '';
-    const oddsB = b.odds !== null ? ` (${b.odds}x)` : '';
-    const line = `🟦 **${a.name}**${oddsA} vs 🟥 **${b.name}**${oddsB}`;
-    if (line.length <= maxLength) return line;
-  }
-
   const full = participants
-    .map((p) => `**${p.name}**${p.odds !== null ? ` (${p.odds}x)` : ''}`)
+    .map((p, idx) => `${getContenderEmoji(idx)} **${p.name}**${p.odds !== null ? ` (${p.odds}x)` : ''}`)
     .join(' vs ');
   if (full.length <= maxLength) return full;
 
@@ -442,6 +648,268 @@ function formatMatchListContenders(participants, maxLength = 260) {
 function findParticipantInMatch(match, playerName) {
   const target = playerName.trim().toLowerCase();
   return getMatchParticipants(match).find((p) => p.name.toLowerCase() === target) || null;
+}
+
+/**
+ * Show the bet-amount modal for a selected contender index on a match.
+ */
+async function showBetAmountModal(interaction, matchId, participantIdx) {
+  if (interaction.message) {
+    registerDashboardMessage(matchId, interaction.message);
+  }
+
+  const modal = new ModalBuilder()
+    .setCustomId(`bet_modal:${matchId}:${participantIdx}`)
+    .setTitle('Place Match Bet 🎲');
+
+  const amountInput = new TextInputBuilder()
+    .setCustomId('bet_amount')
+    .setLabel('How many coins do you want to bet?')
+    .setStyle(TextInputStyle.Short)
+    .setPlaceholder('Enter coin amount (e.g. 500)')
+    .setRequired(true);
+
+  modal.addComponents(new ActionRowBuilder().addComponents(amountInput));
+  await interaction.showModal(modal);
+}
+
+/**
+ * Handle modal submission for placing a bet via button or select menu.
+ * Supports `bet_modal:<matchId>:<idx>`, `bet_modal_idx_<matchId>_<idx>`, and legacy `bet_modal_[ab]_<matchId>`.
+ */
+async function handleBetModalSubmit(interaction) {
+  const customId = interaction.customId;
+  let matchId = NaN;
+  let participantIdx = -1;
+
+  const newModalMatch = customId.match(/^bet_modal:(\d+):(\d+)$/);
+  if (newModalMatch) {
+    matchId = parseInt(newModalMatch[1], 10);
+    participantIdx = parseInt(newModalMatch[2], 10);
+  } else {
+    const idxModalMatch = customId.match(/^bet_modal_idx_(\d+)_(\d+)$/);
+    if (idxModalMatch) {
+      matchId = parseInt(idxModalMatch[1], 10);
+      participantIdx = parseInt(idxModalMatch[2], 10);
+    } else {
+      const legacyModalMatch = customId.match(/^bet_modal_([ab])_(\d+)$/);
+      if (legacyModalMatch) {
+        participantIdx = legacyModalMatch[1] === 'a' ? 0 : 1;
+        matchId = parseInt(legacyModalMatch[2], 10);
+      }
+    }
+  }
+
+  if (isNaN(matchId) || participantIdx < 0) {
+    return false;
+  }
+
+  await interaction.deferReply({ ephemeral: true });
+
+  const amountStr = interaction.fields.getTextInputValue('bet_amount').trim();
+  const amount = POSITIVE_INT_RE.test(amountStr) ? parseInt(amountStr, 10) : NaN;
+
+  if (isNaN(amount) || amount <= 0) {
+    await interaction.followUp({
+      content: '❌ Please enter a valid positive whole number for your bet.',
+      ephemeral: true,
+    });
+    return true;
+  }
+
+  const guildId = interaction.guild.id;
+
+  const { data: match, error } = await supabase
+    .from('matches')
+    .select('*')
+    .eq('id', matchId)
+    .eq('guild_id', guildId)
+    .maybeSingle();
+
+  if (error || !match) {
+    await interaction.followUp({ content: '❌ Match not found.', ephemeral: true });
+    return true;
+  }
+
+  if (match.status !== 'open') {
+    await refreshMatchDashboard(match, interaction.message || interaction.client);
+    await interaction.followUp({
+      content: '❌ This match is no longer open for betting.',
+      ephemeral: true,
+    });
+    return true;
+  }
+
+  const participants = getMatchParticipants(match);
+  const selectedParticipant = participants[participantIdx];
+  if (!selectedParticipant) {
+    await interaction.followUp({
+      content: '❌ Invalid contender selected for this match.',
+      ephemeral: true,
+    });
+    return true;
+  }
+
+  const playerName = selectedParticipant.name;
+
+  // Enforce one bet per user per match
+  const { data: existingBet } = await supabase
+    .from('match_bets')
+    .select('id')
+    .eq('match_id', match.id)
+    .eq('user_id', interaction.user.id)
+    .maybeSingle();
+
+  if (existingBet) {
+    await interaction.followUp({
+      content: '❌ You have already placed a bet on this match. Only one bet is allowed.',
+      ephemeral: true,
+    });
+    return true;
+  }
+
+  const balance = await getBalance(interaction.user.id, guildId);
+  if (balance < amount) {
+    await interaction.followUp({
+      content: `❌ Insufficient funds. You only have **${balance.toLocaleString()}** Mochi Coins.`,
+      ephemeral: true,
+    });
+    return true;
+  }
+
+  try {
+    await debit(
+      interaction.user.id,
+      guildId,
+      amount,
+      'match_bet',
+      `Bet on ${playerName} in Match #${match.id}`
+    );
+
+    const { error: betError } = await supabase.from('match_bets').insert({
+      match_id: match.id,
+      guild_id: guildId,
+      user_id: interaction.user.id,
+      supported: playerName,
+      amount,
+    });
+
+    if (betError) {
+      await credit(
+        interaction.user.id,
+        guildId,
+        amount,
+        'bet_refund',
+        `Refund for failed bet on Match #${match.id}`
+      );
+      if (betError.code === '23505') {
+        await interaction.followUp({
+          content: '❌ You have already placed a bet on this match. Only one bet is allowed.',
+          ephemeral: true,
+        });
+        return true;
+      }
+      throw betError;
+    }
+
+    await refreshMatchDashboard(match, interaction.message || interaction.client);
+
+    await interaction.followUp({
+      content: `✅ Bet placed successfully! You bet **${amount.toLocaleString()}** coins on **${playerName}** in Match #${match.id}! 🍀`,
+      ephemeral: true,
+    });
+
+    if (interaction.channel?.send) {
+      await interaction.channel.send(
+        `🎲 **${interaction.user.username}** placed a bet of **${amount.toLocaleString()}** coins on **${playerName}** (Match #${match.id})!`
+      );
+    }
+  } catch (err) {
+    console.error(err);
+    await interaction.followUp({
+      content: '❌ Something went wrong while placing your bet.',
+      ephemeral: true,
+    });
+  }
+
+  return true;
+}
+
+/**
+ * Unified interactionCreate handler for Live Match Dashboard buttons,
+ * StringSelectMenu selections, and bet-amount modal submissions.
+ * Returns true if the interaction belonged to the betting dashboard.
+ */
+async function handleBetInteraction(interaction) {
+  if (interaction.isButton()) {
+    const customId = interaction.customId;
+    let matchId = NaN;
+    let participantIdx = -1;
+
+    const newBtnMatch = customId.match(/^bet:(\d+):(\d+)$/);
+    if (newBtnMatch) {
+      matchId = parseInt(newBtnMatch[1], 10);
+      participantIdx = parseInt(newBtnMatch[2], 10);
+    } else {
+      const idxBtnMatch = customId.match(/^bet_idx_(\d+)_(\d+)$/);
+      if (idxBtnMatch) {
+        matchId = parseInt(idxBtnMatch[1], 10);
+        participantIdx = parseInt(idxBtnMatch[2], 10);
+      } else if (customId.startsWith('bet_a_') || customId.startsWith('bet_b_')) {
+        participantIdx = customId.startsWith('bet_a_') ? 0 : 1;
+        matchId = parseInt(customId.split('_')[2], 10);
+      }
+    }
+
+    if (!isNaN(matchId) && participantIdx >= 0) {
+      await showBetAmountModal(interaction, matchId, participantIdx);
+      return true;
+    }
+    return false;
+  }
+
+  if (interaction.isStringSelectMenu()) {
+    const selectMatch = interaction.customId.match(/^bet_select:(\d+)$/);
+    if (!selectMatch) return false;
+
+    const matchId = parseInt(selectMatch[1], 10);
+    const selectedValue = interaction.values?.[0];
+    let participantIdx = POSITIVE_INT_RE.test(String(selectedValue))
+      ? parseInt(selectedValue, 10)
+      : -1;
+
+    if (participantIdx < 0 && selectedValue && interaction.guild) {
+      const { data: match } = await supabase
+        .from('matches')
+        .select('*')
+        .eq('id', matchId)
+        .eq('guild_id', interaction.guild.id)
+        .maybeSingle();
+
+      if (match) {
+        participantIdx = getMatchParticipants(match).findIndex(
+          (p) => p.name.toLowerCase() === String(selectedValue).trim().toLowerCase()
+        );
+      }
+    }
+
+    if (participantIdx < 0) {
+      await interaction.reply({
+        content: '❌ Invalid contender selection.',
+        ephemeral: true,
+      });
+      return true;
+    }
+
+    await showBetAmountModal(interaction, matchId, participantIdx);
+    return true;
+  }
+
+  if (interaction.isModalSubmit()) {
+    return handleBetModalSubmit(interaction);
+  }
+
+  return false;
 }
 
 const bettingCommands = {
@@ -491,35 +959,10 @@ const bettingCommands = {
 
     if (error) throw error;
 
-    let matchDisplayBlock;
-    if (isTwoContenders) {
-      matchDisplayBlock = `### 🟦 ${participants[0].name} \u00A0\u00A0**VS**\u00A0\u00A0 🟥 ${participants[1].name}`;
-    } else {
-      const lines = participants.map(
-        (p, idx) => `**${idx + 1}.** ${p.name}${p.odds !== null ? ` — **${p.odds.toFixed(2)}x**` : ''}`
-      );
-      matchDisplayBlock = lines.join('\n');
-    }
-
-    const headerText = isTwoContenders
-      ? `🏆 A new match is now open for betting!\nClick the buttons below or use \`mochi support <player> <amount>\` to place your bet.\n\n`
-      : `🏆 A new **${participants.length}-contender** match is now open for betting!\nClick a button below or use \`mochi support <player> <amount>\` to place your bet.\n\n`;
-
-    let description = `${headerText}${matchDisplayBlock}`;
-    if (description.length > MAX_EMBED_DESCRIPTION - 16) {
-      description = `${description.slice(0, MAX_EMBED_DESCRIPTION - 20)}…`;
-    }
-
-    const embed = new EmbedBuilder()
-      .setColor(0x00FF00)
-      .setTitle(`🎲 Live Match Dashboard (ID: #${match.id})`)
-      .setDescription(description)
-      .addFields({ name: '📊 Payout Odds', value: formatOddsSummary(participants) })
-      .setFooter({ text: 'Mochi Match System' })
-      .setTimestamp();
-
-    const components = buildBetButtonRows(match.id, participants);
-    await message.reply({ embeds: [embed], components });
+    const embed = buildMatchDashboardEmbed(match, participants, []);
+    const components = buildDashboardComponents(match.id, participants);
+    const sentMsg = await message.reply({ embeds: [embed], components });
+    registerDashboardMessage(match.id, sentMsg);
   },
 
   // ─── matches ───
@@ -639,6 +1082,7 @@ const bettingCommands = {
     const totalBetsCount = allBets.length;
 
     const contenderLines = participants.map((p, idx) => {
+      const emoji = getContenderEmoji(idx);
       const contenderBets = allBets.filter(
         (b) => b.supported.toLowerCase() === p.name.toLowerCase()
       );
@@ -649,7 +1093,7 @@ const bettingCommands = {
         match.winner && match.winner.toLowerCase() === p.name.toLowerCase() ? ' 🏆' : '';
 
       return (
-        `**${idx + 1}. ${p.name}**${winnerBadge}\n` +
+        `${emoji} **${idx + 1}. ${p.name}**${winnerBadge}\n` +
         `└ Odds: ${oddsLabel} • Bets: **${contenderBets.length}** • Wagered: **${totalWagered.toLocaleString()}** coins (**${pct}%**)`
       );
     });
@@ -729,7 +1173,6 @@ const bettingCommands = {
       return;
     }
 
-    // Fetch open matches in this guild so we can match against JSONB participants and legacy columns
     const { data: openMatches, error: matchesError } = await supabase
       .from('matches')
       .select('*')
@@ -851,7 +1294,6 @@ const bettingCommands = {
       return;
     }
 
-    // Check wallet balance
     const balance = await getBalance(message.author.id, guildId);
     if (balance < amount) {
       await message.reply({
@@ -865,7 +1307,6 @@ const bettingCommands = {
       return;
     }
 
-    // Deduct coins from wallet (lock them)
     await debit(
       message.author.id,
       guildId,
@@ -874,7 +1315,6 @@ const bettingCommands = {
       `Bet on ${supportedPlayer} in Match #${selectedMatch.id}`
     );
 
-    // Record the bet
     const { error: betError } = await supabase.from('match_bets').insert({
       match_id: selectedMatch.id,
       guild_id: guildId,
@@ -904,6 +1344,8 @@ const bettingCommands = {
       }
       throw betError;
     }
+
+    await refreshMatchDashboard(selectedMatch, message.client);
 
     const embed = embeds.success(
       'Bet Placed! 🎲',
@@ -1034,6 +1476,8 @@ const bettingCommands = {
       }
     }
 
+    await refreshMatchDashboard(closedMatch, message.client);
+
     let outcomeSummary;
     if (totalPool === 0) {
       outcomeSummary = 'No bets were placed on this match.';
@@ -1126,6 +1570,8 @@ const bettingCommands = {
       }
     }
 
+    await refreshMatchDashboard(cancelledMatch, message.client);
+
     const participants = getMatchParticipants(match);
     const matchTitle = formatMatchTitle(participants, 300);
     const embed = embeds.warning(
@@ -1136,12 +1582,17 @@ const bettingCommands = {
   },
 };
 
-// Expose helpers as non-enumerable properties so `...bettingCommands` in index.js
-// does not register them as Discord chat commands.
+// Expose helpers and component handlers as non-enumerable properties so
+// `...bettingCommands` in index.js does not register them as text commands.
 Object.defineProperties(bettingCommands, {
   getMatchParticipants: { value: getMatchParticipants, enumerable: false },
   formatMatchTitle: { value: formatMatchTitle, enumerable: false },
   parseCreateMatchArgs: { value: parseCreateMatchArgs, enumerable: false },
+  buildDashboardComponents: { value: buildDashboardComponents, enumerable: false },
+  buildMatchDashboardEmbed: { value: buildMatchDashboardEmbed, enumerable: false },
+  handleBetInteraction: { value: handleBetInteraction, enumerable: false },
+  handleBetModalSubmit: { value: handleBetModalSubmit, enumerable: false },
+  refreshMatchDashboard: { value: refreshMatchDashboard, enumerable: false },
 });
 
 module.exports = bettingCommands;

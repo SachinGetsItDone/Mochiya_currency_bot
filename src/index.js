@@ -1,11 +1,10 @@
 const { Client, GatewayIntentBits, Partials, Collection } = require('discord.js');
 const config = require('./config');
 const { supabase } = require('./utils/supabase');
-const { getBalance, credit, debit } = require('./utils/wallet');
 const economyCommands = require('./commands/economy');
 const tournamentCommands = require('./commands/tournament');
 const bettingCommands = require('./commands/betting');
-const { getMatchParticipants } = bettingCommands;
+const { handleBetInteraction } = bettingCommands;
 const shopCommands = require('./commands/shop');
 const rouletteCommands = require('./commands/roulette');
 const embeds = require('./utils/embeds');
@@ -143,153 +142,12 @@ client.on('messageCreate', async (message) => {
   }
 });
 
-// ─── Event: Interaction Create (Buttons & Modals) ───
+// ─── Event: Interaction Create (Buttons, Select Menus & Modals) ───
 client.on('interactionCreate', async (interaction) => {
-  if (interaction.isButton()) {
-    const customId = interaction.customId;
-    let matchId = null;
-    let participantIdx = null;
-
-    const idxButtonMatch = customId.match(/^bet_idx_(\d+)_(\d+)$/);
-    if (idxButtonMatch) {
-      matchId = parseInt(idxButtonMatch[1], 10);
-      participantIdx = parseInt(idxButtonMatch[2], 10);
-    } else if (customId.startsWith('bet_a_') || customId.startsWith('bet_b_')) {
-      participantIdx = customId.startsWith('bet_a_') ? 0 : 1;
-      matchId = parseInt(customId.split('_')[2], 10);
-    }
-
-    if (matchId !== null && !isNaN(matchId) && participantIdx !== null && !isNaN(participantIdx)) {
-      const { ModalBuilder, TextInputBuilder, TextInputStyle, ActionRowBuilder } = require('discord.js');
-
-      const modal = new ModalBuilder()
-        .setCustomId(`bet_modal_idx_${matchId}_${participantIdx}`)
-        .setTitle('Place Match Bet 🎲');
-
-      const amountInput = new TextInputBuilder()
-        .setCustomId('bet_amount')
-        .setLabel('How many coins do you want to bet?')
-        .setStyle(TextInputStyle.Short)
-        .setPlaceholder('Enter coin amount (e.g. 500)')
-        .setRequired(true);
-
-      const actionRow = new ActionRowBuilder().addComponents(amountInput);
-      modal.addComponents(actionRow);
-
-      await interaction.showModal(modal);
-    }
-    return;
-  }
-
-  if (interaction.isModalSubmit()) {
-    const customId = interaction.customId;
-    if (customId.startsWith('bet_modal_')) {
-      await interaction.deferReply({ ephemeral: true });
-
-      let matchId = NaN;
-      let participantIdx = -1;
-
-      const idxModalMatch = customId.match(/^bet_modal_idx_(\d+)_(\d+)$/);
-      if (idxModalMatch) {
-        matchId = parseInt(idxModalMatch[1], 10);
-        participantIdx = parseInt(idxModalMatch[2], 10);
-      } else {
-        const legacyModalMatch = customId.match(/^bet_modal_([ab])_(\d+)$/);
-        if (legacyModalMatch) {
-          participantIdx = legacyModalMatch[1] === 'a' ? 0 : 1;
-          matchId = parseInt(legacyModalMatch[2], 10);
-        }
-      }
-
-      const amountStr = interaction.fields.getTextInputValue('bet_amount').trim();
-      const amount = /^\d+$/.test(amountStr) ? parseInt(amountStr, 10) : NaN;
-
-      if (isNaN(amount) || amount <= 0) {
-        await interaction.followUp({ content: '❌ Please enter a valid positive whole number for your bet.', ephemeral: true });
-        return;
-      }
-
-      if (isNaN(matchId) || participantIdx < 0) {
-        await interaction.followUp({ content: '❌ Invalid bet modal submission.', ephemeral: true });
-        return;
-      }
-
-      const guildId = interaction.guild.id;
-
-      // Fetch match
-      const { data: match, error } = await supabase
-        .from('matches')
-        .select('*')
-        .eq('id', matchId)
-        .eq('guild_id', guildId)
-        .eq('status', 'open')
-        .single();
-
-      if (error || !match) {
-        await interaction.followUp({ content: '❌ This match is no longer open for betting.', ephemeral: true });
-        return;
-      }
-
-      const participants = getMatchParticipants(match);
-      const selectedParticipant = participants[participantIdx];
-      if (!selectedParticipant) {
-        await interaction.followUp({ content: '❌ Invalid contender selected for this match.', ephemeral: true });
-        return;
-      }
-
-      const playerName = selectedParticipant.name;
-
-      // Check if user already placed a bet on this match
-      const { data: existingBet } = await supabase
-        .from('match_bets')
-        .select('id')
-        .eq('match_id', match.id)
-        .eq('user_id', interaction.user.id)
-        .maybeSingle();
-
-      if (existingBet) {
-        await interaction.followUp({ content: '❌ You have already placed a bet on this match. Only one bet is allowed.', ephemeral: true });
-        return;
-      }
-
-      // Check balance
-      const balance = await getBalance(interaction.user.id, guildId);
-      if (balance < amount) {
-        await interaction.followUp({ content: `❌ Insufficient funds. You only have **${balance.toLocaleString()}** Mochi Coins.`, ephemeral: true });
-        return;
-      }
-
-      // Deduct coins & record bet
-      try {
-        await debit(interaction.user.id, guildId, amount, 'match_bet', `Bet on ${playerName} in Match #${match.id}`);
-        const { error: betError } = await supabase
-          .from('match_bets')
-          .insert({
-            match_id: match.id,
-            guild_id: guildId,
-            user_id: interaction.user.id,
-            supported: playerName,
-            amount: amount,
-          });
-
-        if (betError) {
-          await credit(interaction.user.id, guildId, amount, 'bet_refund', `Refund for failed bet on Match #${match.id}`);
-          if (betError.code === '23505') {
-            await interaction.followUp({ content: '❌ You have already placed a bet on this match. Only one bet is allowed.', ephemeral: true });
-            return;
-          }
-          throw betError;
-        }
-
-        await interaction.followUp({ content: `✅ Bet placed successfully! You bet **${amount.toLocaleString()}** coins on **${playerName}**! 🍀`, ephemeral: true });
-
-        // Optionally send a public notification in the channel
-        await interaction.channel.send(`🎲 **${interaction.user.username}** placed a bet of **${amount.toLocaleString()}** coins on **${playerName}**!`);
-      } catch (err) {
-        console.error(err);
-        await interaction.followUp({ content: '❌ Something went wrong while placing your bet.', ephemeral: true });
-      }
-    }
+  try {
+    await handleBetInteraction(interaction);
+  } catch (err) {
+    console.error('❌ Error handling betting interaction:', err);
   }
 });
 
